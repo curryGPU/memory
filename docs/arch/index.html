@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>curryGPU Memory 内存模型方案</title>
+<meta name="cp-title" content="curryGPU Memory 内存模型方案">
+<meta name="cp-say" content="零依赖纯 Rust 多精度事件驱动 GPU 与 AI 加速器内存子系统及主机互连时序模型（v0.2.0）：支持 10 种 JEDEC 标准、Ideal/Bandwidth/BankLevel/CommandLevel 四档因果调度与 5 种主机互连协议">
+<meta name="cp-kind" content="方案">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="theme-color" content="#2747B0">
+<link rel="stylesheet" href="/kit.css">
+<link rel="stylesheet" href="/ui.css">
+<style>
+.card .t { margin-top: 6px; }
+.t.nw td:first-child { white-space: nowrap; }
+.scroll > table.t { min-width: 560px; }
+.card > p:not(.say):not(.next) { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
+code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a class="back" href="/">← 全部</a>
+  <div class="top"><h1>curryGPU Memory 内存模型方案</h1><span class="sub">curryGPU/memory v0.2.0 · 纯 Rust 零依赖 · 因果事件驱动 · 10 种 JEDEC 标准 · 5 种主机互连</span></div>
+  <nav class="jump">
+    <a href="#overview">核心指标</a>
+    <a href="#event">因果事件驱动</a>
+    <a href="#fidelity">四档仿真精度</a>
+    <a href="#standards">JEDEC 与地址映射</a>
+    <a href="#interconnect">主机互连与工作区</a>
+  </nav>
+</header>
+<p class="oneline" data-c="say">零依赖纯 Rust 多精度事件驱动 GPU 与 AI 加速器内存子系统及主机互连时序模型（v0.2.0）：支持 10 种 JEDEC 标准、Ideal/Bandwidth/BankLevel/CommandLevel 四档因果调度与 5 种主机互连协议</p>
+
+<section class="sec" id="overview">
+  <h2>核心能力概览 <small>面向架构探索与 RTL 对拍的单一时序事实源</small></h2>
+  <div class="wall">
+    <div class="card wide" id="mem-kpi" data-c="mem-kpi">
+      <div class="metrics">
+        <div class="metric"><b>0 外部依赖</b><span>纯 Rust 标准库实现 · 定点确定性 · 离线构建</span></div>
+        <div class="metric"><b>10 种 JEDEC 标准</b><span>HBM2/2E/3/3E/4 · GDDR6/7 · DDR5 · LPDDR5/5X</span></div>
+        <div class="metric"><b>4 档统一精度</b><span>Ideal · Bandwidth · BankLevel · CommandLevel</span></div>
+        <div class="metric"><b>5 种主机互连</b><span>PCIe 4/5/6 Flit · CXL 3.0 .mem · Coherent C2C</span></div>
+      </div>
+      <p>统一封装物理地址解码、无偏 L2 分片哈希、因果完成事件驱动 DRAM 控制器与全双工定点主机互连链路，同时满足大规模架构空间探索与精确 RTL 验证需求。</p>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="event">
+  <h2>调度架构：因果完成事件驱动取代预测式状态克隆 <small>零拷贝推进 + 空闲刷新快进</small></h2>
+  <div class="wall">
+    <div class="card wide" id="predict-vs-event" data-c="predict-vs-event">
+      <h3>预测式状态拷贝回放 vs 因果时间戳事件驱动（<code>MemorySystem</code>）</h3>
+      <p class="say">传统预测回放每次缓存缺失都复制控制器状态试跑命令循环，新请求到达后会打乱排程并导致重复模拟；本模型沿因果皮秒时间戳对每条 DRAM 命令仅真实推进一次，空闲刷新支持 <code>O(1)</code> 快进。</p>
+      <svg class="dg" viewBox="0 0 900 250" role="img" aria-label="预测式状态拷贝与因果事件驱动对比">
+        <rect class="box off" x="16" y="14" width="868" height="96" rx="8"/>
+        <text class="t" x="32" y="38">传统预测式回放（重复模拟）：缓存缺失 → 克隆通道与 Bank 状态 → 试跑命令循环预测回填时刻</text>
+        <text class="s" x="32" y="60">后续并发请求继续到达 → 打破既有 FR-FCFS 仲裁与读写翻转排程 → 先前预测失效作废</text>
+        <text class="s" x="32" y="82">真实控制器再次重跑相同命令循环并反复修正完成时间（高并发下引发大量无效状态拷贝开销）</text>
+        <text class="lb" x="868" y="38" text-anchor="end">Speculative State-Cloning</text>
+
+        <rect class="box hl" x="16" y="138" width="180" height="92" rx="8"/>
+        <text class="t" x="30" y="164">本地与远端请求入队</text>
+        <text class="s" x="30" y="186">submit() 本地访存</text>
+        <text class="s" x="30" y="206">submit_remote() 跨卡流量</text>
+
+        <rect class="box ref" x="228" y="138" width="252" height="92" rx="8"/>
+        <text class="t" x="242" y="164">MemorySystem（仅推进一次）</text>
+        <text class="s" x="242" y="186">next_command_ps() → step_to()</text>
+        <text class="s" x="242" y="206">settle_refresh_idle() O(1) 快进</text>
+
+        <rect class="box hl" x="512" y="138" width="176" height="92" rx="8"/>
+        <text class="t" x="526" y="164">drain_completions()</text>
+        <text class="s" x="526" y="186">产出确定性完成事件</text>
+        <text class="s" x="526" y="206">反压与信用自然闭环</text>
+
+        <rect class="box" x="720" y="138" width="164" height="92" rx="8"/>
+        <text class="t" x="734" y="164">唤醒上游调用方</text>
+        <text class="s" x="734" y="186">L2 MSHR / SM Warp</text>
+        <text class="s" x="734" y="206">或 RTL 验证总线响应</text>
+
+        <path class="w" d="M196 184 L228 184"/>
+        <path class="w" d="M480 184 L512 184"/>
+        <path class="w" d="M688 184 L720 184"/>
+      </svg>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="fidelity">
+  <h2>单一因果完成堆下的四档仿真精度 <small>统一请求/完成契约</small></h2>
+  <div class="wall">
+    <div class="card wide scroll" id="mem-tiers" data-c="mem-tiers">
+      <p class="say">四档精度共享同一套 <code>MemorySystem</code> 接口，支持在同一轨迹下对比算力上限、通道带宽瓶颈、Bank 行局部性与完整命令总线开销。</p>
+      <table class="t nw">
+        <tr><th>档位 (<code>MemoryFidelity</code>)</th><th>建模物理约束与调度机制</th><th>推进开销</th><th>典型用途</th></tr>
+        <tr><td><code>Ideal</code></td><td>固定基础往返延迟、无限带宽、无排队与 Bank 冲突</td><td>极低</td><td>定位计算单元与片上缓存理论吞吐上限</td></tr>
+        <tr><td><code>Bandwidth</code></td><td>每通道/伪通道峰值带宽限速、突发串行化排队与基础延迟</td><td>很低</td><td>大规模集群配置初筛与 L1/L2 容量探索</td></tr>
+        <tr><td><code>BankLevel</code></td><td>通道仲裁、Bank 开闭状态、Row Buffer 命中/冲突与刷新折算</td><td>低</td><td>常规微架构探索、访存局部性与地址交织优化</td></tr>
+        <tr><td><code>CommandLevel</code></td><td>FR-FCFS + <code>starvation_cap_ck</code> 老化、独立 HBM Row/Col CA 与共享 CA 总线、<code>tRRD_S/L</code>、<code>tCCD_S/L</code>、DQ 防重叠、高低水位读写翻转（读空自动写排空）、<code>REFpb</code> / <code>REFsb</code> / <code>REFab</code></td><td>按事件精确跳拍</td><td>RTL 控制器对拍、尾延迟病理诊断与 <code>BankLevel</code> 标定</td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="standards">
+  <h2>10 种 JEDEC 标准与超页感知地址映射 <small>覆盖 HBM2–HBM4 / GDDR6–7 / DDR5 / LPDDR5X</small></h2>
+  <div class="wall">
+    <div class="card wide scroll" id="jedec-presets" data-c="jedec-presets">
+      <h3>内置公开 JEDEC 显存与内存标准预设（<code>DramStandard</code>）</h3>
+      <table class="t nw">
+        <tr><th>标准</th><th>默认速率</th><th>参考规范</th><th>通道 / 伪通道拓扑</th><th>每通道 Bank 组织</th><th>行大小</th><th>CA 总线与刷新</th></tr>
+        <tr><td><code>HBM2</code></td><td>HBM2-2000</td><td>JESD235B</td><td>16 PCs</td><td>16 Banks/PC (4 BG)</td><td>1 KB</td><td>独立 Row/Col CA · <code>REFpb</code></td></tr>
+        <tr><td><code>HBM2E</code></td><td>HBM2E-3600</td><td>JESD235D</td><td>16 PCs</td><td>32 Banks/PC (2-SID)</td><td>1 KB</td><td>独立 Row/Col CA · <code>REFpb</code></td></tr>
+        <tr><td><code>HBM3</code></td><td>HBM3-6400</td><td>JESD238</td><td>16 PCs</td><td>32 Banks/PC (2-SID)</td><td>1 KB</td><td>独立 Row/Col CA · 机会主义 <code>REFpb</code></td></tr>
+        <tr><td><code>HBM3E</code></td><td>HBM3E-9600</td><td>JESD238A</td><td>16 PCs</td><td>48 Banks/PC (3-SID 12H)</td><td>1 KB</td><td>独立 Row/Col CA · 机会主义 <code>REFpb</code></td></tr>
+        <tr><td><code>HBM4</code></td><td>HBM4-12800</td><td>JESD270</td><td>32 PCs</td><td>64 Banks/PC (4-SID 16H)</td><td>1 KB</td><td>独立 Row/Col CA · 机会主义 <code>REFpb</code></td></tr>
+        <tr><td><code>GDDR6</code></td><td>GDDR6-20000</td><td>JESD250C</td><td>24 Ch</td><td>16 Banks/Ch (4 BG)</td><td>2 KB</td><td>共享 CA · <code>REFpb</code></td></tr>
+        <tr><td><code>GDDR7</code></td><td>GDDR7-32000</td><td>JESD253 PAM3</td><td>64 Sub-Ch</td><td>16 Banks/Sub-Ch (4 BG)</td><td>2 KB</td><td>共享 CA · <code>REFpb</code></td></tr>
+        <tr><td><code>DDR5</code></td><td>DDR5-6400</td><td>JESD79-5B</td><td>16 Sub-Ch</td><td>32 Banks/Sub-Ch (8 BG)</td><td>8 KB (64 B Burst)</td><td>共享 CA · <code>REFsb</code> 同序 Bank 刷新</td></tr>
+        <tr><td><code>LPDDR5</code></td><td>LPDDR5-6400</td><td>JESD209-5B</td><td>16 Ch</td><td>16 Banks/Ch (4 BG)</td><td>2 KB</td><td>共享 CA · <code>REFpb</code></td></tr>
+        <tr><td><code>LPDDR5X</code></td><td>LPDDR5X-8533</td><td>JESD209-5C</td><td>16 Ch</td><td>16 Banks/Ch (4 BG)</td><td>2 KB</td><td>共享 CA · <code>REFpb</code></td></tr>
+      </table>
+    </div>
+
+    <div class="card wide scroll" id="addr-hash" data-c="addr-hash">
+      <h3>物理地址解码、非 2 幂 L2 Slice 哈希与多卡远端入口</h3>
+      <table class="t nw">
+        <tr><th>关键机制</th><th>设计要点与解决的架构问题</th><th>对应类型 / 接口</th></tr>
+        <tr><td>2 MB 超页折叠 + GF(2) L2 哈希</td><td>折叠大页内与超页高位参与奇偶散列，兼容 <code>2/4/8/16/64</code> 及非 2 幂 <code>48/96</code> L2 Slice 拓扑</td><td><code>AddressMapConfig</code> · <code>DramAddress</code></td></tr>
+        <tr><td>L2 Slice 与物理伪通道解耦置换</td><td>显式分离 L2 分片数与 DRAM 通道/伪通道数，并对 Slice 内局部伪通道位做置换防突发偏斜</td><td><code>AddressMapConfig::for_standard(...)</code></td></tr>
+        <tr><td>多 SID / Bank Group / Row XOR 交织</td><td>用行高位异或打散 2/3/4-SID 堆叠层、Bank Group 与 Bank，消除 2 幂张量列步长冲突</td><td><code>hbm3e_default()</code> · <code>hbm4_default()</code> 等</td></tr>
+        <tr><td>多卡远端 Fabric HBM 入口竞争</td><td>模拟跨 GPU NVLink / C2C 远端访存经限速入口队列与本地 SM 竞争同一 HBM 伪通道</td><td><code>RemoteIngressConfig</code> · <code>submit_remote()</code></td></tr>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="interconnect">
+  <h2>主机互连模型与 Workspace Crate 结构 <small>全双工定点链路与独立 CLI 工具链</small></h2>
+  <div class="wall">
+    <div class="card scroll" id="host-links" data-c="host-links">
+      <h3>5 种主机与一致性扩展链路预设（<code>mem-pcie</code>）</h3>
+      <table class="t nw">
+        <tr><th>协议枚举</th><th>构造函数</th><th>单向有效带宽</th><th>帧编码与保序特征</th></tr>
+        <tr><td><code>Pcie4</code></td><td><code>pcie4_x16()</code></td><td>~31.5 GB/s</td><td>128b/130b TLP 帧开销 · 全双工定点流水线</td></tr>
+        <tr><td><code>Pcie5</code></td><td><code>pcie5_x16()</code></td><td>~63.0 GB/s</td><td>128b/130b TLP 帧开销 · Posted Write 串行化</td></tr>
+        <tr><td><code>Pcie6Flit</code></td><td><code>pcie6_x16()</code></td><td>~117.3 GB/s</td><td>PAM4 256 B Flit 模式 · 固定帧传输开销</td></tr>
+        <tr><td><code>Cxl3Mem</code></td><td><code>cxl3_mem_x16()</code></td><td>~121.0 GB/s</td><td>CXL 3.0 <code>.mem</code> Flit HDM 低往返延迟扩展内存</td></tr>
+        <tr><td><code>CoherentC2c</code></td><td><code>coherent_c2c()</code></td><td>450.0 GB/s</td><td>芯片间高带宽一致性互连 · <code>Flush</code> 屏障严格保序</td></tr>
+      </table>
+    </div>
+
+    <div class="card scroll" id="mem-crates" data-c="mem-crates">
+      <h3>Workspace 五大成员 Crate（<code>v0.2.0</code>）</h3>
+      <table class="t nw">
+        <tr><th>Crate</th><th>职责</th><th>核心入口</th></tr>
+        <tr><td><code>mem-addr</code></td><td>物理地址解码、2 MB GF(2) L2 Slice 哈希与 SID/BG/Row XOR 交织</td><td><code>DramAddress</code> · <code>AddressMapConfig</code></td></tr>
+        <tr><td><code>mem-model</code></td><td>四档精度事件驱动控制器、10 种 JEDEC 标准与远端 Fabric 入口</td><td><code>MemorySystem</code> · <code>MemoryFidelity</code></td></tr>
+        <tr><td><code>mem-pcie</code></td><td>全双工定点主机互连链路与 Posted Write / <code>Flush</code> 屏障模型</td><td><code>PcieLink</code> · <code>HostLinkProtocol</code></td></tr>
+        <tr><td><code>mem-cli</code></td><td>零依赖命令行标准查询、地址解码、四档对比与 CSV 轨迹仿真器</td><td><code>protocols</code> · <code>compare</code> · <code>decode</code> · <code>trace</code></td></tr>
+        <tr><td><code>mem-e2e</code></td><td>5 套件端到端确定性与协议时序不变量验收程序</td><td><code>cargo run --release -p mem-e2e</code></td></tr>
+      </table>
+      <div class="next">相关页面：<a href="/currygpu/todo-memory/">curryGPU memory 待办</a></div>
+    </div>
+  </div>
+</section>
+</div>
+<script src="/ui.js"></script>
+</body>
+</html>

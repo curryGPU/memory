@@ -1,0 +1,15 @@
+{
+  "about": "The pages of docs/ on curryPlan: tools/publish-docs publishes each source as it is on GitHub's main to <project>/<page> (curryPlan's cron) and checks them (--check).",
+  "pages": [
+    {
+      "source": "docs/arch/index.html",
+      "project": "currygpu",
+      "page": "memory"
+    },
+    {
+      "source": "docs/plan/todo.html",
+      "project": "currygpu",
+      "page": "todo-memory"
+    }
+  ]
+}
