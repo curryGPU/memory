@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Fetch, verify and install the dependencies declared in deps.json (make deps).
+
+usage: tools/provision --stage S        what the ci/accept stage S needs (ci/stage.sh calls this first)
+       tools/provision --for NAME       what NAME needs (a test, an example or a make target named in "for")
+       tools/provision --all            every entry
+       tools/provision NAME...          these entries
+       tools/provision --list           the entries, their version, source and users
+       tools/provision --make-vars F    write F, the make variables of every entry (DEP_DIR_<NAME>, DEP_STAMP_<NAME>)
+       tools/provision --jobs           the parallel jobs of a build here: the CPUs
+       tools/provision --jobs --job-memory GIB   of a pool of compiles taking GIB GiB each: the CPUs, but no more
+                                        than fit in memory (cgroup memory.high/max, else MemAvailable)
+
+An entry is installed into its destination (.build/third_party/<name>) and is done when the destination holds
+.ready-<id>: <id> is its sha256 (or git commit), followed by a hash of what it installs from: the entry itself (all
+but "about", "for", "stages", "env" and "check"), its "inputs", its uv project and the ids of the entries it requires.
+The machine cache is $CF_DEPS_CACHE, which must exist and be writable (default ~/.cache/curryGPU-deps):
+  <cache>/<sha256>                 a downloaded file: written to a temporary name, verified, then renamed
+  <cache>/git/<name>.git           a bare repository holding the commits fetched for a git source
+  <cache>/installed/<name>-<id>    the installed entry (.ready-<id> written last); the destination links to it
+  <cache>/python, <cache>/uv       uv's Python installations and package cache
+Nothing else is kept on a machine: deleting the cache only means fetching again. Using an entry of the cache marks
+it (its time); a run of provision removes, at most once a day, the installed entries, downloads and git repositories
+no tree on the machine used for GC_DAYS (gc). In a slot of the machine pool the
+cache is the machine's, mounted read-write at the same path into the slot's container: a job installs what it lacks
+where it runs, so an entry built from source is built against the userland that uses it. A checksum, a commit or a
+check that does not match is an error; nothing is substituted.
+
+deps.json describes the entries of a Linux host (x86_64). On macOS (arm64) an entry with "on": "linux" does not
+exist, one with "on": "darwin" exists only there, and the keys of an entry's "darwin" object replace the entry's own
+(null removes one): another download, a build from source where there is no macOS binary, another check.
+
+Work across repositories: CURRYGPU_DEV_<NAME>=<directory> (NAME as in the make variables: CURRYGPU_DEV_SPEC,
+CURRYGPU_DEV_CC, CURRYGPU_DEV_SIM, CURRYGPU_DEV_TEST; for the entry currygpu it is CURRYGPU_DEV_PREFIX, an SDK prefix
+such as a driver checkout's .build) makes the entry's destination a link to that directory instead of installing the
+pinned one: nothing is fetched, built or checked for it, and its "env" is written as for an installed entry. A run
+with one of them is a development run, not an acceptance of what deps.json pins; every stage prints which were set.
+
+.build/third_party/deps.env (for `source`) gets the "env" variables of every entry that is ready, CUDA_HOME, RTLSIM,
+CURRYGPU_ONNX_PYTHON and so on; an "env" key ending in + goes in front
+of that search path. A gh: source needs GH_TOKEN (e.g. GH_TOKEN=$(gh auth token) make deps; a pool job has it);
+the token is sent only to api.github.com. A git: source of a private repository needs the ssh key (a pool job in a
+container has the host's, through GIT_SSH_COMMAND).
+This file is the spec repository's tools/provision; every curryGPU repository has an identical copy, which a commit
+that moves its spec pin brings up to that spec's (spec tools/sync-provision copies it, --check compares).
+"""
+import argparse
+import contextlib
+import fcntl
+import fnmatch
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TP = ROOT / ".build" / "third_party"
+# The cache may belong to another user (a slot container sees the host's files as nobody's): git must still read it.
+GIT = ["git", "-c", "safe.directory=*"]
+GC_DAYS = 30           # an entry of the cache no tree used for this long goes (gc)
+
+
+def log(msg):
+    print(f"provision: {msg}", flush=True)
+
+
+def die(msg):
+    sys.exit(f"provision: ERROR: {msg}")
+
+
+PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
+
+
+def load():
+    """The entries of deps.json as they are on this platform (see the header)."""
+    deps = {}
+    for name, e in json.loads((ROOT / "deps.json").read_text())["deps"].items():
+        darwin = e.pop("darwin", {})
+        if e.pop("on", PLATFORM) != PLATFORM:
+            continue
+        if PLATFORM == "darwin":
+            e = {k: v for k, v in {**e, **darwin}.items() if v is not None}
+        deps[name] = e
+    for name, e in deps.items():
+        for r in e.get("requires", []):
+            if r not in deps:
+                die(f"{name} requires {r}, which deps.json does not have on {PLATFORM}")
+    return deps
+
+
+def var(name):
+    return re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def dev_dir(name):
+    """The directory CURRYGPU_DEV_<NAME> gives for entry NAME (CURRYGPU_DEV_PREFIX for currygpu), else None."""
+    key = "CURRYGPU_DEV_PREFIX" if name == "currygpu" else f"CURRYGPU_DEV_{var(name)}"
+    value = os.environ.get(key)
+    if not value:
+        return None
+    d = Path(value).resolve()
+    if not d.is_dir():
+        die(f"{key}={value} is not a directory")
+    return d
+
+
+# ---------------------------------------------------------------- cache
+
+class Cache:
+    def __init__(self):
+        if os.environ.get("CF_DEPS_CACHE"):
+            # The machine's cache, which a pool slot mounts at the same path: missing is a missing mount.
+            self.dir = Path(os.environ["CF_DEPS_CACHE"])
+            if not self.dir.is_dir():
+                die(f"CF_DEPS_CACHE={self.dir} does not exist (a slot container without the deps mount?)")
+        else:
+            self.dir = Path.home() / ".cache" / "curryGPU-deps"
+            with contextlib.suppress(OSError):
+                self.dir.mkdir(parents=True, exist_ok=True)
+        if not (self.dir.is_dir() and os.access(self.dir, os.W_OK)):
+            die(f"the cache {self.dir} is not writable (a pool slot mounts it read-write)")
+
+    def blob(self, sha):
+        return self.dir / sha if (self.dir / sha).is_file() else None
+
+    def gc(self):
+        """At most once a day: remove what no tree used for GC_DAYS (an entry's time is its last use, see used),
+        and what an install or download that failed left behind a day ago."""
+        mark, now = self.dir / ".gc", time.time()
+        with contextlib.suppress(OSError):
+            if now - mark.stat().st_mtime < 86400:
+                return
+        mark.touch()
+        old, stale, gone = now - GC_DAYS * 86400, now - 86400, []
+
+        def age(p):
+            with contextlib.suppress(OSError):
+                return p.stat().st_mtime
+            return now
+
+        for p in self.dir.iterdir():
+            if re.fullmatch(r"[0-9a-f]{64}", p.name) and age(p) < old \
+                    or p.name.startswith(".tmp-") and age(p) < stale:
+                p.unlink(missing_ok=True)
+                gone.append(p.name[:16])
+        for p in sorted((self.dir / "installed").glob("*-*")):
+            name = p.name.rsplit("-", 1)[0]
+            ready = list(p.glob(".ready-*"))
+            if (min(map(age, ready)) if ready else age(p)) >= (old if ready else stale):
+                continue
+            with self.lock(name):
+                shutil.rmtree(p, ignore_errors=True)
+            gone.append(p.name)
+        for p in sorted((self.dir / "git").glob("*.git")):
+            if age(p) < old:
+                with self.lock(p.name[:-4]):
+                    shutil.rmtree(p, ignore_errors=True)
+                gone.append(f"git/{p.name}")
+        if gone:
+            log(f"gc: removed {len(gone)} entries unused for {GC_DAYS} days from {self.dir}: {' '.join(gone)}")
+
+
+    @contextlib.contextmanager
+    def lock(self, name):
+        d = self.dir / "locks"
+        d.mkdir(parents=True, exist_ok=True)
+        with open(d / f"{name}.lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+
+def used(path):
+    """Mark a cache entry as used now (gc keeps it)."""
+    with contextlib.suppress(OSError):
+        os.utime(path)
+
+
+# ---------------------------------------------------------------- download
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def gh_asset_url(name, source):
+    """gh:<owner>/<repo>@<tag>/<asset>: the asset's download URL, from the API with GH_TOKEN (the tag may hold /)."""
+    m = re.fullmatch(r"gh:([^/@]+)/([^/@]+)@(.+)/([^/]+)", source)
+    if not m:
+        die(f"{name}: bad source {source}")
+    owner, repo, tag, asset = m.groups()
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        die(f"{name}: {source} needs GH_TOKEN, a GitHub token that can read {owner}/{repo} "
+            "(e.g. GH_TOKEN=$(gh auth token))")
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "provision"}
+    req = urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            release = json.load(r)
+    except urllib.error.HTTPError as e:
+        die(f"{name}: release {tag} of {owner}/{repo}: HTTP {e.code}")
+    found = [a for a in release.get("assets", []) if a["name"] == asset]
+    if not found:
+        die(f"{name}: release {tag} of {owner}/{repo} has no asset {asset}")
+    # The asset URL redirects to storage that must not get the token: follow the redirect without it.
+    req = urllib.request.Request(found[0]["url"], headers={**headers, "Accept": "application/octet-stream"})
+    try:
+        urllib.request.build_opener(NoRedirect).open(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+            return e.headers["Location"]
+        die(f"{name}: asset {asset}: HTTP {e.code}")
+    die(f"{name}: asset {asset}: no redirect to its storage")
+
+
+def download(name, e, cache):
+    """The entry's file in the cache, downloaded and verified when it is not there."""
+    sha = e["sha256"]
+    path = cache.blob(sha)
+    if path:
+        used(path)
+        return path
+    source = e["source"]
+    tmp = cache.dir / f".tmp-{sha[:16]}-{os.getpid()}"
+    for attempt in range(1, 4):
+        log(f"{name}: downloading {source}" + (f" (attempt {attempt})" if attempt > 1 else ""))
+        # A release asset's storage URL is signed for a few minutes: each attempt asks for a new one.
+        url = gh_asset_url(name, source) if source.startswith("gh:") else source
+        h, size, t0 = hashlib.sha256(), 0, time.time()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "provision"}),
+                                        timeout=120) as r, open(tmp, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    h.update(chunk)
+                    size += len(chunk)
+                whole = r.headers.get("Content-Length")
+                if whole is not None and size != int(whole):
+                    raise OSError(f"the connection closed after {size} of {whole} bytes")
+            break
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
+            tmp.unlink(missing_ok=True)
+            log(f"{name}: {err}")
+            if attempt == 3:
+                die(f"{name}: download of {source}: {err}")
+            time.sleep(10 * attempt)
+    if h.hexdigest() != sha:
+        tmp.unlink()
+        die(f"{name}: {source} has sha256 {h.hexdigest()}, deps.json says {sha}")
+    os.rename(tmp, cache.dir / sha)
+    log(f"{name}: {size >> 20} MB in {time.time() - t0:.0f} s, sha256 verified, in {cache.dir}")
+    return cache.dir / sha
+
+
+def git(*args, **kw):
+    return subprocess.run([*GIT, *args], check=True, text=True, capture_output=True, **kw).stdout.strip()
+
+
+def has_commit(repo, commit):
+    return repo.is_dir() and subprocess.run([*GIT, "--git-dir", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
+                                            capture_output=True).returncode == 0
+
+
+def git_source(name, e):
+    m = re.fullmatch(r"git:(.+)@([0-9a-f]{40}|submodule)", e["source"])
+    if not m:
+        die(f"{name}: bad git source {e['source']}")
+    url, commit = m.groups()
+    if commit == "submodule":
+        commit = gitlink(name, e["submodule"])
+    return url, commit
+
+
+def gitlink(name, path):
+    """The commit HEAD pins for submodule PATH (its gitlink)."""
+    r = subprocess.run(["git", "-C", str(ROOT), "ls-tree", "HEAD", path], capture_output=True, text=True)
+    m = re.match(r"160000 commit ([0-9a-f]{40})\t", r.stdout)
+    if not m:
+        die(f"{name}: no gitlink for {path} in HEAD")
+    return m.group(1)
+
+
+def fetch_commit(name, url, commit, cache):
+    """The cache's bare repository of the entry, holding COMMIT (fetched from URL when it does not)."""
+    repo = cache.dir / "git" / f"{name}.git"
+    if has_commit(repo, commit):
+        used(repo)
+        return repo
+    if not repo.is_dir():
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", "--bare", str(repo))
+    log(f"{name}: fetching {commit} from {url}")
+    r = subprocess.run([*GIT, "--git-dir", str(repo), "fetch", "-q", "--depth", "1", url, commit],
+                       capture_output=True, text=True)
+    if r.returncode or not has_commit(repo, commit):
+        die(f"{name}: commit {commit} not fetched from {url}: {r.stderr.strip()}")
+    return repo
+
+
+# ---------------------------------------------------------------- install
+
+# The keys that do not change what is installed: editing them keeps the install.
+NOT_INSTALLED = ("about", "for", "stages", "env", "check")
+
+
+def entry_id(name, e, deps):
+    """<sha256 or commit, 16>-<16 of a hash of what the install is made from> (a uv entry: 32 of the hash)."""
+    if e["source"].startswith("uv:"):
+        base = ""
+    elif e["source"].startswith("git:"):
+        base = git_source(name, e)[1]
+    else:
+        base = e["sha256"]
+    extra = [json.dumps({k: v for k, v in e.items() if k not in NOT_INSTALLED}, sort_keys=True)]
+    for p in e.get("inputs", []):
+        extra.append(hashlib.sha256((ROOT / p).read_bytes()).hexdigest())
+    if e["source"].startswith("uv:"):
+        proj = ROOT / e["source"][3:]
+        extra += [hashlib.sha256((proj / f).read_bytes()).hexdigest() for f in ("pyproject.toml", "uv.lock")]
+    extra += [entry_id(r, deps[r], deps) for r in e.get("requires", [])]
+    h = hashlib.sha256("\n".join(extra).encode()).hexdigest()
+    return f"{base[:16]}-{h[:16]}" if base else h[:32]
+
+
+def dest_of(name, e):
+    return ROOT / e.get("dest", f".build/third_party/{name}")
+
+
+def extract_tar(src, target, strip, paths=None):
+    """Extract SRC (a path or a stream) into TARGET without the first STRIP path components."""
+    # The "tar" filter (no absolute or ../ member names, no setuid bits); "data" rejects the relative symlinks of the
+    # xpack toolchain (lib/bfd-plugins -> ../../libexec) on Python 3.11.4, the host Python of bics-111.
+    kw = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
+    with (tarfile.open(src) if isinstance(src, Path) else tarfile.open(fileobj=src, mode="r|")) as t:
+        for m in t:
+            parts = m.name.split("/")[strip:]
+            if not parts or parts == [""] or parts == ["."]:
+                continue
+            m.name = "/".join(parts)
+            if m.islnk():
+                m.linkname = "/".join(m.linkname.split("/")[strip:])
+            t.extract(m, target, **kw)
+
+
+def archive(name, repo, commit, target, paths=()):
+    p = subprocess.Popen([*GIT, "--git-dir", str(repo), "archive", "--format=tar", commit, *paths], stdout=subprocess.PIPE)
+    extract_tar(p.stdout, target, 0)
+    if p.wait():
+        die(f"{name}: git archive {commit} failed")
+
+
+def submodules(name, repo, commit, url, target, cache):
+    """The submodules of COMMIT ("submodules": true), each at the commit its gitlink pins, into their paths of TARGET."""
+    links = re.findall(r"^160000 commit ([0-9a-f]{40})\t(.+)$", git("--git-dir", str(repo), "ls-tree", "-r", commit), re.M)
+    for sub_commit, path in links:
+        r = subprocess.run([*GIT, "--git-dir", str(repo), "config", "--blob", f"{commit}:.gitmodules", "--get-regexp",
+                            r"^submodule\..*\.(path|url)$"], capture_output=True, text=True)
+        keys = dict(line.split(" ", 1) for line in r.stdout.splitlines())
+        section = next((k[:-len(".path")] for k, v in keys.items() if k.endswith(".path") and v == path), None)
+        if not section:
+            die(f"{name}: .gitmodules of {commit} has no submodule at {path}")
+        sub_url = keys[section + ".url"]
+        if sub_url.startswith("."):   # relative to the repository that holds it
+            sub_url = os.path.normpath(os.path.join(url, sub_url)).replace(":/", "://", 1)
+        sub_name = f"{name}-{re.sub(r'[^A-Za-z0-9]+', '-', path)}"
+        sub_repo = fetch_commit(sub_name, sub_url, sub_commit, cache)
+        (target / path).mkdir(parents=True, exist_ok=True)
+        archive(sub_name, sub_repo, sub_commit, target / path)
+        submodules(sub_name, sub_repo, sub_commit, sub_url, target / path, cache)
+
+
+def unpack(name, e, src, target, cache):
+    if isinstance(src, tuple):   # git: (repo, commit)
+        repo, commit = src
+        archive(name, repo, commit, target, e.get("paths", []))
+        if e.get("submodules"):
+            submodules(name, repo, commit, git_source(name, e)[0], target, cache)
+        return
+    u = e.get("unpack", {"type": "none"})
+    if u["type"] == "tar":
+        extract_tar(src, target, u.get("strip", 0))
+    elif u["type"] == "zip":
+        n = 0
+        with zipfile.ZipFile(src) as z:
+            for info in z.infolist():
+                if info.filename.startswith(u["prefix"]) and not info.is_dir():
+                    out = target / u.get("to", "") / info.filename[len(u["prefix"]):]
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(z.read(info))
+                    n += 1
+        if not n:
+            die(f"{name}: nothing under {u['prefix']} in {e['source']}")
+    elif u["type"] == "file":
+        try:
+            os.link(src, target / u["name"])   # the cache's own file when it is on the same file system
+        except OSError:
+            shutil.copyfile(src, target / u["name"])
+    elif u["type"] != "none":
+        die(f"{name}: unknown unpack type {u['type']}")
+
+
+def bash(name, what, cmd, cwd, env):
+    r = subprocess.run(["bash", "-c", f"set -o pipefail; {cmd}"], cwd=cwd, env=env)
+    if r.returncode:
+        die(f"{name}: {what} failed (exit {r.returncode}): {cmd}")
+
+
+def cgroups():
+    """This process's cgroup v2 directory and those of its parents up to the root. The root is /sys/fs/cgroup, or
+    $PROVISION_CGROUP_ROOT, a directory laid out as /sys/fs/cgroup is, to try the limits below on made-up values."""
+    root = Path(os.environ.get("PROVISION_CGROUP_ROOT") or "/sys/fs/cgroup")
+    try:
+        groups = [root / Path("/proc/self/cgroup").read_text().strip().split(":", 2)[2].lstrip("/")]
+    except (OSError, IndexError):
+        return []
+    while groups[-1] != root and root in groups[-1].parents:
+        groups.append(groups[-1].parent)
+    return groups
+
+
+def cpus():
+    """The CPUs this process may use: its affinity, capped by the lowest cgroup v2 CPU quota (cpu.max, rounded up to
+    whole CPUs) of it and its parents that is set (on macOS CF_THREADS, a slot's share, else the machine's CPUs)."""
+    if sys.platform == "darwin":
+        return int(os.environ.get("CF_THREADS") or os.cpu_count() or 1)
+    n = len(os.sched_getaffinity(0))
+    for group in cgroups():
+        with contextlib.suppress(OSError, ValueError):
+            quota, period = (group / "cpu.max").read_text().split()
+            if quota != "max":
+                n = min(n, -(-int(quota) // int(period)))
+    return n
+
+
+def memory():
+    """The memory this process may use: the lowest cgroup v2 memory.high or memory.max of it and its parents that is
+    set (the kernel throttles a cgroup above its memory.high), else MemAvailable (on macOS CF_MEM_GB, a slot's share,
+    else the machine's memory)."""
+    if sys.platform == "darwin":
+        gb = os.environ.get("CF_MEM_GB")
+        return int(gb) << 30 if gb else int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                                                            text=True).stdout)
+    limits = []
+    for group in cgroups():
+        for limit in ("memory.high", "memory.max"):
+            with contextlib.suppress(OSError):
+                value = (group / limit).read_text().strip()
+                if value != "max":
+                    limits.append(int(value))
+    if not limits:
+        meminfo = Path("/proc/meminfo").read_text()
+        limits.append(int(meminfo.split("MemAvailable:")[1].split()[0]) << 10)
+    return min(limits)
+
+
+def build_jobs(job_memory=None):
+    """Parallel jobs of a build here: the CPUs (JOBS of an entry's build; tools/provision --jobs). A target whose
+    compiles are heavy declares the memory one takes, its measured peak, and builds in a pool of its own
+    (tools/provision --jobs --job-memory GIB): the CPUs, but no more than fit in memory at that much each."""
+    jobs = cpus()
+    if job_memory is not None:
+        jobs = min(jobs, int(memory() // (job_memory * (1 << 30))))
+    return max(1, jobs)
+
+
+def build_env(e, deps, out):
+    env = {"JOBS": str(build_jobs()), **os.environ, "OUT": str(out), "ROOT": str(ROOT)}
+    for r in e.get("requires", []):
+        env[f"DEP_{var(r)}"] = str(dest_of(r, deps[r]))
+    return env
+
+
+def check(name, e, deps, out):
+    """The entry's check, run where it is used: after an install, and whenever a tree links an installed entry of
+    the cache (installed by a job elsewhere on the machine)."""
+    if e.get("check"):
+        bash(name, "check", e["check"], out, build_env(e, deps, out))
+
+
+def install(name, e, deps, out, eid, cache):
+    """Install entry NAME into OUT and write OUT/.ready-<eid> last."""
+    shutil.rmtree(out, ignore_errors=True)
+    if out.is_symlink():
+        out.unlink()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    env = build_env(e, deps, out)
+    source = e["source"]
+    if source.startswith("uv:"):
+        uv_sync(name, e, deps, out, cache, env)
+    else:
+        if source.startswith("git:"):
+            src = fetch_commit(name, *git_source(name, e), cache)
+            src = (src, git_source(name, e)[1])
+        else:
+            src = download(name, e, cache)
+            env["BLOB"] = str(src)
+        out.mkdir()
+        work = out
+        if e.get("build"):
+            work = out.parent / f".work-{name}-{os.getpid()}"
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir()
+            env["TMPDIR"] = str(work / ".tmp")
+        log(f"{name}: installing {e['version']} into {out}")
+        unpack(name, e, src, work, cache)
+        if work != out:
+            (work / ".tmp").mkdir(exist_ok=True)  # TMPDIR of the build (autoconf's config.guess needs it to exist)
+        for cmd in e.get("build", []):
+            bash(name, "build", cmd, work, env)
+        if work != out:
+            shutil.rmtree(work)
+    check(name, e, deps, out)
+    (out / f".ready-{eid}").write_text(json.dumps({"name": name, "version": e["version"], "source": e["source"],
+                                                   "id": eid}) + "\n")
+
+
+def uv_sync(name, e, deps, out, cache, env):
+    uv = dest_of("uv", deps["uv"]) / "uv"
+    proj = ROOT / e["source"][3:]
+    env = {**env, "UV_PROJECT_ENVIRONMENT": str(out), "UV_PYTHON_INSTALL_DIR": str(cache.dir / "python"),
+           "UV_CACHE_DIR": str(cache.dir / "uv"), "UV_NO_CONFIG": "1"}
+    env.pop("VIRTUAL_ENV", None)
+    groups = [x for g in e.get("groups", []) for x in ("--group", g)]
+    cmd = [str(uv), "sync", "--frozen", "--managed-python", "--project", str(proj),
+           *(["--no-default-groups", *groups] if groups else [])]
+    log(f"{name}: uv sync {e['source'][3:]} ({e['version']}) into {out}")
+    if subprocess.run(cmd, env=env).returncode:
+        die(f"{name}: {' '.join(cmd)} failed")
+
+
+def link(dest, target):
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.symlink_to(target)
+
+
+def provision(name, deps, cache, done):
+    if name in done:
+        return
+    done.add(name)
+    e = deps[name]
+    for r in e.get("requires", []):
+        provision(r, deps, cache, done)
+    dev = dev_dir(name)
+    if dev:
+        dest = dest_of(name, e)
+        if not (dest.is_symlink() and dest.resolve() == dev):
+            link(dest, dev)
+        log(f"{name}: DEV {dev} in place of the pinned {e['version']}")
+        return
+    if e.get("submodule"):
+        sub = ROOT / e["submodule"]
+        if sub.is_dir() and not sub.is_symlink() and any(sub.iterdir()):
+            commit = git_source(name, e)[1]
+            r = subprocess.run([*GIT, "-C", str(sub), "rev-parse", "HEAD"], capture_output=True, text=True)
+            if r.returncode or r.stdout.strip() != commit:
+                die(f"{name}: {e['submodule']} is checked out at {r.stdout.strip() or '(no commit)'}, the tree pins "
+                    f"{commit} (git submodule update {e['submodule']})")
+            log(f"{name}: {e['submodule']} is checked out at the pinned {commit[:12]} (git submodule)")
+            return
+    eid = entry_id(name, e, deps)
+    dest = dest_of(name, e)
+    stamp = f".ready-{eid}"
+    if not (dest / stamp).is_file():
+        shared = cache.dir / "installed" / f"{name}-{eid[:40]}"
+        if (shared / stamp).is_file():
+            check(name, e, deps, shared)
+            link(dest, shared)
+            log(f"{name}: {e['version']} from {shared}")
+        else:
+            with cache.lock(name):
+                if not (shared / stamp).is_file():
+                    install(name, e, deps, shared, eid, cache)
+            link(dest, shared)
+            log(f"{name}: {e['version']} installed into {shared}")
+    used(dest / stamp)
+    if e.get("submodule"):
+        sub = ROOT / e["submodule"]
+        if not (sub.is_symlink() and sub.resolve() == dest.resolve()):
+            if sub.is_symlink():
+                sub.unlink()
+            elif sub.is_dir():
+                sub.rmdir()
+            sub.symlink_to(os.path.relpath(dest, sub.parent))
+            log(f"{name}: {e['submodule']} -> {os.path.relpath(dest, ROOT)}")
+
+
+def write_env(deps):
+    """deps.env: the variables of every entry whose destination is ready."""
+    lines = ["# Written by tools/provision: the variables of the dependencies that are installed (deps.json)."]
+    for name, e in deps.items():
+        dest = dest_of(name, e)
+        try:
+            ready = (dest / f".ready-{entry_id(name, e, deps)}").is_file()
+        except (OSError, SystemExit):
+            ready = False
+        ready = ready or (dev_dir(name) is not None and dest.is_symlink())
+        for k, v in e.get("env", {}).items() if ready else ():
+            if k.endswith("+"):   # in front of a search path: VAR="value${VAR:+:$VAR}"
+                k = k[:-1]
+                lines.append(f"export {k}=\"{v.format(dir=dest)}${{{k}:+:${k}}}\"")
+            else:
+                lines.append(f"export {k}='{v.format(dir=dest)}'")
+    TP.mkdir(parents=True, exist_ok=True)
+    tmp = TP / f".deps.env.{os.getpid()}"
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, TP / "deps.env")
+
+
+def make_vars(deps, path):
+    lines = ["# Written by tools/provision --make-vars from deps.json."]
+    for name, e in deps.items():
+        if e.get("submodule") or e["source"].startswith("uv:"):
+            continue
+        dest = dest_of(name, e)
+        lines += [f"DEP_DIR_{var(name)} := {dest}", f"DEP_STAMP_{var(name)} := {dest}/.ready-{entry_id(name, e, deps)}",
+                  f"DEP_VERSION_{var(name)} := {e['version']}"]
+        if e["source"].startswith("git:"):
+            lines.append(f"DEP_COMMIT_{var(name)} := {git_source(name, e)[1]}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def gib(text):
+    """--job-memory: a compile's GiB, a finite number above 0 (0 would leave the pool no memory bound)."""
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"not a finite number of GiB above 0: {text}")
+    return value
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("names", nargs="*")
+    ap.add_argument("--stage")
+    ap.add_argument("--for", dest="for_")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--make-vars")
+    ap.add_argument("--jobs", action="store_true")
+    ap.add_argument("--job-memory", type=gib)
+    a = ap.parse_args()
+    if a.job_memory is not None and not a.jobs:
+        ap.error("--job-memory sizes the pool of --jobs")
+    if a.jobs:
+        return print(build_jobs(a.job_memory))
+    deps = load()
+    if a.make_vars:
+        return make_vars(deps, a.make_vars)
+    if a.list:
+        for name, e in deps.items():
+            users = ", ".join(e.get("stages", []) + e.get("for", []))
+            print(f"{name:26} {e['version']:40.40} {e['source']}\n{'':26} {users}")
+        return
+    unknown = [n for n in a.names if n not in deps]
+    if unknown:
+        die(f"not in deps.json: {' '.join(unknown)}")
+    want = list(a.names)
+    if a.all:
+        want = list(deps)
+    if a.stage:
+        want += [n for n, e in deps.items() if a.stage in e.get("stages", [])]
+    if a.for_:
+        found = [n for n, e in deps.items() if any(fnmatch.fnmatch(u, a.for_) for u in e.get("for", []))]
+        if not found:
+            die(f"no entry of deps.json is for {a.for_}")
+        want += found
+    if not (a.names or a.all or a.stage or a.for_):
+        ap.error("give --stage, --for, --all or entry names")
+    cache = Cache()
+    log(f"cache {cache.dir}")
+    done = set()
+    for n in want:
+        provision(n, deps, cache, done)
+    write_env(deps)
+    cache.gc()
+    log(f"ready: {', '.join(sorted(done)) or 'nothing'}; variables in {TP / 'deps.env'}")
+
+
+if __name__ == "__main__":
+    main()

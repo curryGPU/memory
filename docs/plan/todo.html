@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>curryGPU memory 待办</title>
+<meta name="cp-title" content="curryGPU memory 待办">
+<meta name="cp-say" content="curryGPU/memory v0.2.0 演进与验收记录：纯 Rust 零依赖五 Crate 工作区、10 种 JEDEC 显存/内存标准、5 种主机互连预设、CLI 轨迹仿真器与 5 套件端到端验收全部通过">
+<meta name="cp-kind" content="笔记">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="theme-color" content="#2747B0">
+<link rel="stylesheet" href="/kit.css">
+<link rel="stylesheet" href="/ui.css">
+<style>
+.card .t { margin-top: 6px; }
+.t.nw td:first-child { white-space: nowrap; }
+.scroll > table.t { min-width: 520px; }
+code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a class="back" href="/">← 全部</a>
+  <div class="top"><h1>curryGPU memory 待办</h1><span class="sub">源文件 docs/plan/todo.html · 架构设计见 /currygpu/memory/ · 版本 v0.2.0</span></div>
+</header>
+<p class="oneline" data-c="say">curryGPU/memory v0.2.0 演进与验收记录：纯 Rust 零依赖五 Crate 工作区、10 种 JEDEC 显存/内存标准、5 种主机互连预设、CLI 轨迹仿真器与 5 套件端到端验收全部通过</p>
+
+<section class="sec" id="items">
+  <h2>版本里程碑与端到端验收 <small>v0.2.0 开源工作区与后续路线图</small></h2>
+  <div class="wall">
+    <div class="card wide" id="m-v020-summary" data-c="m-v020-summary">
+      <h3><span class="badge ok">v0.2.0 已完成</span> 零依赖纯 Rust 5 套件端到端验收（<code>ci/accept</code> 全绿）</h3>
+      <p class="say"><code>mem-addr</code>、<code>mem-model</code>、<code>mem-pcie</code>、<code>mem-cli</code> 与 <code>mem-e2e</code> 五大 Crate 零第三方依赖、零告警构建，全部端到端不变量与 CLI 轨迹回放通过验收。</p>
+      <div class="scroll"><table class="t nw">
+        <tr><th>套件</th><th>端到端验证内容与架构不变量</th><th>状态</th></tr>
+        <tr><td><code>E2E-1</code> 地址解码与 L2 哈希</td><td>2 MB 超页折叠 GF(2) 奇偶哈希在 2 幂（<code>2/4/8/16/64</code>）与非 2 幂（<code>48/96</code>）L2 Slice 及多 SID 下均匀散列</td><td><span class="badge ok">PASS</span></td></tr>
+        <tr><td><code>E2E-2</code> 四档精度物理单调性</td><td><code>Ideal</code> ≤ <code>Bandwidth</code> ≤ <code>BankLevel</code> ≤ <code>CommandLevel</code> 在顺序流、随机聚集与同 Bank 行冲突下严格单调</td><td><span class="badge ok">PASS</span></td></tr>
+        <tr><td><code>E2E-3</code> 读写水位与读空写排空</td><td>高低水位读写转向批处理正常生效，且读队列排空后低于高水位的残余写请求自动完整排空，零写饥饿</td><td><span class="badge ok">PASS</span></td></tr>
+        <tr><td><code>E2E-4</code> 高并发事件驱动与远端入口</td><td>万级并发混合请求、机会主义 <code>REFpb</code> / <code>REFsb</code> 刷新、<code>settle_refresh_idle()</code> 快进及 <code>submit_remote()</code> 远端竞争 100% 确定性完成</td><td><span class="badge ok">PASS</span></td></tr>
+        <tr><td><code>E2E-5</code> 全双工主机互连与屏障</td><td><code>PCIe 4/5/6 Flit</code>、<code>CXL 3.0 .mem</code> 与 <code>Coherent C2C</code> 定点带宽精确，Posted Write 与 <code>Flush</code> 屏障严格保序</td><td><span class="badge ok">PASS</span></td></tr>
+      </table></div>
+    </div>
+
+    <div class="card" id="m-standards-cli" data-c="m-standards-cli">
+      <h3><span class="badge ok">已完成</span> 10 种公开 JEDEC 标准、5 种主机互连与独立 CLI 仿真器</h3>
+      <p class="say">完整覆盖 <code>HBM2</code>、<code>HBM2E</code>、<code>HBM3</code>、<code>HBM3E</code>、<code>HBM4</code>（32 伪通道 4-SID 16-High）、<code>GDDR6</code>、<code>GDDR7</code>（PAM3）、<code>DDR5</code>（<code>REFsb</code>）、<code>LPDDR5</code>、<code>LPDDR5X</code>，配套 <code>mem-cli</code>（<code>protocols</code> / <code>compare</code> / <code>decode</code> / <code>trace</code>）及 <code>examples/traces/</code> 三组基准 CSV 轨迹。</p>
+      <div class="next">下一步：围绕 HBM4 自适应开闭页策略与 CXL 扩展内存池冷热分层补充专题基准轨迹。</div>
+    </div>
+
+    <div class="card" id="m-roadmap" data-c="m-roadmap">
+      <h3><span class="badge">规划中</span> 后续开源演进路线（v0.3+）</h3>
+      <p class="say">在保持零第三方依赖与因果事件驱动核心不变的前提下，扩展基于 <code>ACT</code> / <code>RD</code> / <code>WR</code> / <code>PRE</code> / <code>REF</code> 命令计数的动态与背景能耗估算接口（pJ/bit），并增加细粒度 QoS 流量类别仲裁与更多公开推理/训练访存轨迹。</p>
+      <div class="next">相关页面：<a href="/currygpu/memory/">curryGPU Memory 内存模型方案</a></div>
+    </div>
+  </div>
+</section>
+</div>
+<script src="/ui.js"></script>
+</body>
+</html>

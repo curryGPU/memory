@@ -1,0 +1,8 @@
+[package]
+name = "mem-addr"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/curryGPU/memory"
+
+[dependencies]

@@ -1,0 +1,11 @@
+[package]
+name = "mem-cli"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/curryGPU/memory"
+
+[dependencies]
+mem-addr = { path = "../mem-addr" }
+mem-model = { path = "../mem-model" }
+mem-pcie = { path = "../mem-pcie" }

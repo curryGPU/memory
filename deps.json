@@ -1,0 +1,32 @@
+{
+ "about": [
+  "Pinned Rust 1.95.0 toolchain shared via $CF_DEPS_CACHE across curryGPU repositories (tools/provision)."
+ ],
+ "deps": {
+  "rust": {
+   "version": "1.95.0 (rustc 1.95.0 59807616e 2026-04-14)",
+   "source": "https://static.rust-lang.org/dist/rust-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+   "sha256": "2e0338f18ecbaa4a0f631b9e80e8b8e26bb6fe77dd5454fba8a70cf96c1e84a1",
+   "about": "Pinned Rust 1.95.0 toolchain (rustc, cargo, and host rust-std) installed from the official Rust project distribution tarball via install.sh to build and verify the zero-dependency curryGPU/memory Rust workspace.",
+   "unpack": {
+    "type": "tar",
+    "strip": 1
+   },
+   "build": [
+    "./install.sh --prefix=\"$OUT\" --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu --disable-ldconfig"
+   ],
+   "check": "\"$OUT/bin/cargo\" --version | grep -q '^cargo 1\\.95\\.0 ' && \"$OUT/bin/rustc\" --version | grep -q '^rustc 1\\.95\\.0 '",
+   "darwin": {
+    "source": "https://static.rust-lang.org/dist/rust-1.95.0-aarch64-apple-darwin.tar.xz",
+    "sha256": "0382ac0e7acab0daa24710701442e9fd284148b75265bdb2f59e38b60b03ac3c",
+    "build": [
+     "./install.sh --prefix=\"$OUT\" --components=rustc,cargo,rust-std-aarch64-apple-darwin --disable-ldconfig"
+    ]
+   },
+   "stages": [
+    "build",
+    "e2e"
+   ]
+  }
+ }
+}
