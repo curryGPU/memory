@@ -193,22 +193,15 @@ impl MemorySystem {
         self.step_to(req.submit_ps);
 
         let ingress = self.config.remote_ingress;
-        if !ingress.enabled || ingress.bytes_per_second == 0 {
-            let arrive_ps = req.submit_ps.saturating_add(ingress.base_latency_ps);
+        let serialize = ingress.enabled && ingress.bytes_per_second != 0;
+        if !serialize && ingress.base_latency_ps == 0 {
+            // A direct handoff is accepted only if the channel takes it.
+            if let Err(err) = self.admit_local(req, req.submit_ps) {
+                self.remote_stats.refused_requests += 1;
+                return Err(err);
+            }
             self.remote_stats.accepted_requests += 1;
-            self.remote_stats.total_bytes += req.bytes as u64;
-            if arrive_ps == req.submit_ps {
-                return self.admit_local(req, req.submit_ps);
-            }
-            self.pending_remote.push_back(RemotePending {
-                arrive_mc_ps: arrive_ps,
-                orig_submit_ps: req.submit_ps,
-                req,
-            });
-            let depth = self.pending_remote.len() as u32;
-            if depth > self.remote_stats.max_queue_depth {
-                self.remote_stats.max_queue_depth = depth;
-            }
+            self.remote_stats.total_bytes += u64::from(req.bytes);
             return Ok(());
         }
 
@@ -217,22 +210,23 @@ impl MemorySystem {
             return Err(SubmitError::RemoteIngressFull);
         }
 
-        let bps = ingress.bytes_per_second as u128;
-        let ser_ps = (((req.bytes as u128) * 1_000_000_000_000u128) + bps - 1) / bps;
-        let start_ps = req.submit_ps.max(self.remote_free_ps);
-        let wait_ps = start_ps.saturating_sub(req.submit_ps);
-        self.remote_free_ps = start_ps.saturating_add(ser_ps as u64);
-        let arrive_mc_ps = self.remote_free_ps.saturating_add(ingress.base_latency_ps);
-
-        self.remote_stats.accepted_requests += 1;
-        self.remote_stats.total_bytes += req.bytes as u64;
-        self.remote_stats.total_queue_wait_ps += wait_ps;
-
+        let ready_ps = if serialize {
+            let ser_ps = (u128::from(req.bytes) * 1_000_000_000_000)
+                .div_ceil(u128::from(ingress.bytes_per_second));
+            let start_ps = req.submit_ps.max(self.remote_free_ps);
+            self.remote_stats.total_queue_wait_ps += start_ps - req.submit_ps;
+            self.remote_free_ps = start_ps.saturating_add(ser_ps.min(u128::from(u64::MAX)) as u64);
+            self.remote_free_ps
+        } else {
+            req.submit_ps
+        };
         self.pending_remote.push_back(RemotePending {
-            arrive_mc_ps,
+            arrive_mc_ps: ready_ps.saturating_add(ingress.base_latency_ps),
             orig_submit_ps: req.submit_ps,
             req,
         });
+        self.remote_stats.accepted_requests += 1;
+        self.remote_stats.total_bytes += u64::from(req.bytes);
         let depth = self.pending_remote.len() as u32;
         if depth > self.remote_stats.max_queue_depth {
             self.remote_stats.max_queue_depth = depth;

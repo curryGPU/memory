@@ -733,6 +733,60 @@ fn e2e_4_ten_thousand_mixed_and_remote_ingress() {
         "refresh commands must fire during 10k run"
     );
 
+    // A bypassed ingress inherits channel backpressure. Rejecting a request
+    // must not count its data; retry it after the first completion.
+    let mut bypass = MemorySystemConfig::hbm3e_default(MemoryFidelity::CommandLevel);
+    bypass.channel.read_queue_depth = 1;
+    bypass.remote_ingress.enabled = false;
+    bypass.remote_ingress.base_latency_ps = 0;
+    let mut sys = MemorySystem::new(bypass).unwrap();
+    let read = MemRequest {
+        tag: 0,
+        addr: 0x30000,
+        bytes: 32,
+        op: MemOp::Read,
+        submit_ps: 0,
+    };
+    sys.submit_remote(read).unwrap();
+    for tag in 1..8 {
+        assert_eq!(
+            sys.submit_remote(MemRequest { tag, ..read }),
+            Err(SubmitError::QueueFull)
+        );
+    }
+    sys.run_to_idle();
+    assert_eq!(sys.drain_completions().len(), 1);
+    let ingress = sys.stats().remote_ingress;
+    assert_eq!(
+        (
+            ingress.accepted_requests,
+            ingress.refused_requests,
+            ingress.total_bytes
+        ),
+        (1, 7, 32)
+    );
+    sys.submit_remote(MemRequest {
+        tag: 1,
+        submit_ps: sys.now_ps(),
+        ..read
+    })
+    .unwrap();
+    sys.run_to_idle();
+    assert_eq!(sys.drain_completions()[0].tag, 1);
+    assert_eq!(sys.stats().remote_ingress.total_bytes, 64);
+
+    // Even without bandwidth serialization, a delayed request occupies a queue slot.
+    bypass.remote_ingress.base_latency_ps = 50_000;
+    bypass.remote_ingress.queue_depth = 1;
+    let mut delayed = MemorySystem::new(bypass).unwrap();
+    delayed.submit_remote(read).unwrap();
+    assert_eq!(
+        delayed.submit_remote(read),
+        Err(SubmitError::RemoteIngressFull)
+    );
+    delayed.run_to_idle();
+    assert_eq!(delayed.drain_completions().len(), 1);
+
     // Remote fabric ingress contention check.
     let mut cfg_local = MemorySystemConfig::hbm3e_default(MemoryFidelity::CommandLevel);
     cfg_local.remote_ingress = RemoteIngressConfig {
