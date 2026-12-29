@@ -909,7 +909,7 @@ impl Default for ChannelConfig {
 /// Configuration for remote fabric ingress bandwidth & queueing into local memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteIngressConfig {
-    /// Enable bandwidth serialization and queueing for [`crate::MemorySystem::submit_remote`].
+    /// Enable serialization. A nonzero latency still uses the bounded ingress queue.
     pub enabled: bool,
     /// Aggregate remote ingress bandwidth in bytes/second.
     pub bytes_per_second: u64,
@@ -933,7 +933,9 @@ impl Default for RemoteIngressConfig {
 /// Telemetry for remote fabric ingress queueing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemoteIngressStats {
+    /// Requests admitted to the ingress queue or directly to a local channel.
     pub accepted_requests: u64,
+    /// Attempts that hit ingress or direct-handoff channel backpressure.
     pub refused_requests: u64,
     pub total_bytes: u64,
     pub total_queue_wait_ps: u64,
